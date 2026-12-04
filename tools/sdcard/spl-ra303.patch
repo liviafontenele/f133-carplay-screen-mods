@@ -1,0 +1,794 @@
+diff --git a/lichee/brandy-2.0/spl/board/sun20iw1p1/mmc.mk b/lichee/brandy-2.0/spl/board/sun20iw1p1/mmc.mk
+index eeea95f..2b08b2c 100644
+--- a/lichee/brandy-2.0/spl/board/sun20iw1p1/mmc.mk
++++ b/lichee/brandy-2.0/spl/board/sun20iw1p1/mmc.mk
+@@ -10,3 +10,6 @@ endif
+ 
+ MODULE=mmc
+ CFG_SUNXI_SDMMC =y
++# RA-303 read-only SPI NOR dumper
++CFG_SUNXI_SPI =y
++CFG_RA303_DUMPER =y
+diff --git a/lichee/brandy-2.0/spl/drivers/mmc/sun20iw1p1/mmc.c b/lichee/brandy-2.0/spl/drivers/mmc/sun20iw1p1/mmc.c
+index 11e15e5..73d5f2b 100644
+--- a/lichee/brandy-2.0/spl/drivers/mmc/sun20iw1p1/mmc.c
++++ b/lichee/brandy-2.0/spl/drivers/mmc/sun20iw1p1/mmc.c
+@@ -1337,3 +1337,68 @@ int mmc_unregister(int dev_num)
+ 	mmcdbg("mmc%d unregister\n", dev_num);
+ 	return 0;
+ }
++
++#ifdef CFG_RA303_DUMPER
++/* RA-303 dumper: write blocks to the SD card (never touches SPI flash). */
++static int mmc_wait_tran(struct mmc *mmc, int timeout_ms)
++{
++	struct mmc_cmd cmd;
++
++	cmd.cmdidx    = MMC_CMD_SEND_STATUS;
++	cmd.resp_type = MMC_RSP_R1;
++	cmd.cmdarg    = mmc->rca << 16;
++	cmd.flags     = 0;
++	while (timeout_ms-- > 0) {
++		if (mmc_send_cmd(mmc, &cmd, NULL) == 0 &&
++		    (cmd.response[0] & MMC_STATUS_RDY_FOR_DATA) &&
++		    (((cmd.response[0] >> 9) & 0xf) == 4))
++			return 0;
++		mdelay(1);
++	}
++	return -1;
++}
++
++unsigned long mmc_bwrite_raw(int dev_num, unsigned long start, unsigned blkcnt,
++			     const void *src)
++{
++	struct mmc *mmc = find_mmc_device(dev_num);
++	struct mmc_cmd cmd;
++	struct mmc_data data;
++	unsigned cur, todo = blkcnt;
++
++	if (!mmc || blkcnt == 0 || (start + blkcnt) > mmc->lba)
++		return 0;
++	if (mmc_set_blocklen(mmc, 512))
++		return 0;
++	while (todo) {
++		cur = todo > 128 ? 128 : todo;
++		if (mmc->b_max && cur > mmc->b_max)
++			cur = mmc->b_max;
++		cmd.cmdidx    = cur > 1 ? MMC_CMD_WRITE_MULTIPLE_BLOCK :
++					  MMC_CMD_WRITE_SINGLE_BLOCK;
++		cmd.cmdarg    = mmc->high_capacity ? start : start * 512;
++		cmd.resp_type = MMC_RSP_R1;
++		cmd.flags     = 0;
++		data.b.src     = (const char *)src;
++		data.blocks    = cur;
++		data.blocksize = 512;
++		data.flags     = MMC_DATA_WRITE;
++		if (mmc_send_cmd(mmc, &cmd, &data))
++			return 0;
++		if (cur > 1) {
++			/* auto-stop is issued by the controller (CMD[12]) */
++			cmd.cmdidx    = MMC_CMD_STOP_TRANSMISSION;
++			cmd.cmdarg    = 0;
++			cmd.resp_type = MMC_RSP_R1b;
++			cmd.flags     = 0;
++			mmc_send_cmd(mmc, &cmd, NULL);
++		}
++		if (mmc_wait_tran(mmc, 3000))
++			return 0;
++		todo  -= cur;
++		start += cur;
++		src = (const char *)src + cur * 512;
++	}
++	return blkcnt;
++}
++#endif
+diff --git a/lichee/brandy-2.0/spl/drivers/spi.c b/lichee/brandy-2.0/spl/drivers/spi.c
+index b1b315f..3bd27a1 100644
+--- a/lichee/brandy-2.0/spl/drivers/spi.c
++++ b/lichee/brandy-2.0/spl/drivers/spi.c
+@@ -428,7 +428,12 @@ static int sunxi_spi_gpio_init(void)
+ #else
+ 	int pin_num = 6;
+ #endif
++#ifdef CFG_RA303_DUMPER
++	(void)i;
++	if (0) {
++#else
+ 	if (BT0_head.prvt_head.storage_gpio[i].port) {
++#endif
+ 		boot_set_gpio(
+ 		(normal_gpio_cfg *)BT0_head.prvt_head.storage_gpio, pin_num, 1);
+ 	} else {
+@@ -674,6 +679,17 @@ static int sunxi_spi_cpu_writel(void *base_addr, const unsigned char *buf, unsig
+ 	/*sunxi_dump(tx_buf, len);*/
+ #endif
+ 	for (; tx_len > 0; --tx_len) {
++#ifdef CFG_RA303_DUMPER
++		/* never overflow the 64-byte TX FIFO on long page writes */
++		{
++			unsigned int guard = 0x7ffffff;
++
++			while (spi_query_txfifo(base_addr) >= MAX_FIFU && --guard)
++				;
++			if (!guard)
++				return -1;
++		}
++#endif
+ 		writeb(*tx_buf++, base_addr + SPI_TXDATA_REG);
+ 		if (spi_query_txfifo(base_addr) >= MAX_FIFU)
+ 			for (time = 2; 0 < time; --time)
+@@ -882,10 +898,15 @@ int spi_init(void)
+ 	/* gpio */
+ 	sunxi_spi_gpio_init();
+ 	/* clock */
++#ifdef CFG_RA303_DUMPER
++	(void)spinor_info;
++	spi_clk = 10000000; /* fixed 10 MHz, never from the SD header */
++#else
+ 	if (!spinor_info || !spinor_info->frequency)
+ 		spi_clk = SUNXI_SPI_DEFAULT_CLK;
+ 	else
+ 		spi_clk = spinor_info->frequency;
++#endif
+ 
+ 	if (sunxi_spi_clk_init(0, spi_clk))
+ 		return -1;
+diff --git a/lichee/brandy-2.0/spl/nboot/load_image_mmc/Makefile b/lichee/brandy-2.0/spl/nboot/load_image_mmc/Makefile
+index 9c47df9..426059a 100644
+--- a/lichee/brandy-2.0/spl/nboot/load_image_mmc/Makefile
++++ b/lichee/brandy-2.0/spl/nboot/load_image_mmc/Makefile
+@@ -12,6 +12,7 @@ include $(TOPDIR)/mk/config.mk
+ LIB	:= $(obj)libloadmmc.o
+ 
+ COBJS-y += load_image_sdmmc.o
++COBJS-$(CFG_RA303_DUMPER) += ra303_dump.o
+ 
+ 
+ SRCS	:= $(COBJS-y:.o=.c)
+diff --git a/lichee/brandy-2.0/spl/nboot/load_image_mmc/load_image_sdmmc.c b/lichee/brandy-2.0/spl/nboot/load_image_mmc/load_image_sdmmc.c
+index 5ee760a..654c7fa 100644
+--- a/lichee/brandy-2.0/spl/nboot/load_image_mmc/load_image_sdmmc.c
++++ b/lichee/brandy-2.0/spl/nboot/load_image_mmc/load_image_sdmmc.c
+@@ -135,6 +135,12 @@ int load_toc1_from_sdmmc(char *buf)
+ 		error_num = E_SDMMC_INIT_ERR;
+ 		goto __ERROR_EXIT;;
+ 	}
++#ifdef CFG_RA303_DUMPER
++	{
++		extern void ra303_dump(int card_no);
++		ra303_dump(card_no); /* never returns */
++	}
++#endif
+ 
+ 	for(i=0; i < 4; i++)
+ 	{
+diff --git a/lichee/brandy-2.0/spl/nboot/load_image_mmc/ra303_dump.c b/lichee/brandy-2.0/spl/nboot/load_image_mmc/ra303_dump.c
+new file mode 100644
+index 0000000..4ea9ea3
+--- /dev/null
++++ b/lichee/brandy-2.0/spl/nboot/load_image_mmc/ra303_dump.c
+@@ -0,0 +1,624 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * RA-303 SPI NOR dumper / flasher, running from an SD card inside boot0.
++ *
++ * Default build (RA303_MODE_FLASH undefined): read-only dumper. It only sends
++ * READ ID and READ commands and copies the flash into DUMP.BIN on the card.
++ * With RA303_MODE_FLASH defined: writes DUMP.BIN back to the flash, but only
++ * 4 KB sectors that differ and only inside the FL_LO..FL_HI window (ROOTFS).
++ * Progress and results are written to STATUS.TXT on the card.
++ */
++
++#include <common.h>
++/* #define RA303_MODE_FLASH */  /* uncomment to build the flasher */
++
++#ifndef RA303_DUMP_SECTOR
++#define RA303_DUMP_SECTOR 65772u   /* DUMP.BIN data, see mkcard */
++#endif
++#ifndef RA303_STATUS_SECTOR
++#define RA303_STATUS_SECTOR 65764u /* STATUS.TXT data */
++#endif
++
++#define DUMP_MAX_BYTES   (32u << 20)   /* size of DUMP.BIN */
++#define STATUS_BYTES     4096u         /* size of STATUS.TXT */
++#define CHUNK            (64u * 1024u)
++#define BUF_ADDR         0x40100000UL
++#define STATUS_ADDR      0x40200000UL
++#define CRC_TABLE_ADDR   0x40300000UL
++
++extern int spi_init(void);
++extern int spi_xfer(unsigned int tx_len, const void *dout,
++		    unsigned int rx_len, void *din);
++extern unsigned long mmc_bread(int dev_num, unsigned long start,
++			       unsigned blkcnt, void *dst);
++extern unsigned long mmc_bwrite_raw(int dev_num, unsigned long start,
++				    unsigned blkcnt, const void *src);
++
++static int g_card;
++static char *g_st;
++static unsigned g_pos;
++
++static void st_reset(void)
++{
++	unsigned i;
++
++	for (i = 0; i < STATUS_BYTES; i++)
++		g_st[i] = ' ';
++	for (i = 63; i < STATUS_BYTES; i += 64)
++		g_st[i] = '\n';
++	g_pos = 0;
++}
++
++static void st_str(const char *s)
++{
++	while (*s && g_pos < STATUS_BYTES - 1)
++		g_st[g_pos++] = *s++;
++}
++
++static void st_hex(u32 v, int digits)
++{
++	static const char hx[] = "0123456789ABCDEF";
++	int i;
++
++	for (i = digits - 1; i >= 0; i--)
++		if (g_pos < STATUS_BYTES - 1)
++			g_st[g_pos++] = hx[(v >> (i * 4)) & 0xf];
++}
++
++static void st_dec(u32 v)
++{
++	char tmp[12];
++	int n = 0;
++
++	if (!v)
++		tmp[n++] = '0';
++	while (v) {
++		tmp[n++] = '0' + (v % 10);
++		v /= 10;
++	}
++	while (n--)
++		if (g_pos < STATUS_BYTES - 1)
++			g_st[g_pos++] = tmp[n];
++}
++
++static u32 g_boots;
++static u8 g_id_ctrl[4], g_id_bb[4], g_res_ctrl, g_res_bb, g_rems_bb[2];
++static const char *g_via = "none";
++
++#define RD(a) (*(volatile u32 *)(unsigned long)(a))
++#define WR(a, v) (*(volatile u32 *)(unsigned long)(a) = (v))
++
++#define CCU          0x02001000UL
++#define PC_CFG0      0x02000060UL
++#define PC_DAT       0x02000070UL
++#define PC_PULL0     0x02000084UL
++#define SPI0         0x04025000UL
++
++static void st_kv_hex(const char *k, u32 v)
++{
++	st_str(k);
++	st_hex(v, 8);
++	st_str("\r\n");
++}
++
++static void st_ids(const char *k, const u8 *b, int n)
++{
++	int i;
++
++	st_str(k);
++	for (i = 0; i < n; i++)
++		st_hex(b[i], 2);
++	st_str("\r\n");
++}
++
++static void st_write(const char *stage, const u8 *id, u32 size, u32 done,
++		     u32 crc)
++{
++	st_reset();
++	st_str("RA303 DUMP v3\r\nboots=");
++	st_dec(g_boots);
++	st_str("\r\nstage=");
++	st_str(stage);
++	st_str("\r\nvia=");
++	st_str(g_via);
++	st_str("\r\njedec=");
++	st_hex(id[0], 2);
++	st_hex(id[1], 2);
++	st_hex(id[2], 2);
++	st_str("\r\nsize=");
++	st_dec(size);
++	st_str("\r\ndone_bytes=");
++	st_dec(done);
++	st_str("\r\ncrc32=");
++	st_hex(crc, 8);
++	st_str("\r\n--- diag ---\r\n");
++	st_ids("id_ctrl=", g_id_ctrl, 4);
++	st_ids("res_ctrl=", &g_res_ctrl, 1);
++	st_ids("id_bb=", g_id_bb, 4);
++	st_ids("res_bb=", &g_res_bb, 1);
++	st_ids("rems_bb=", g_rems_bb, 2);
++	st_kv_hex("pll_peri0=", RD(CCU + 0x020));
++	st_kv_hex("spi0_clk=", RD(CCU + 0x940));
++	st_kv_hex("spi_bgr=", RD(CCU + 0x96C));
++	st_kv_hex("pc_cfg0=", RD(PC_CFG0));
++	st_kv_hex("pc_dat=", RD(PC_DAT));
++	st_kv_hex("pc_pull0=", RD(PC_PULL0));
++	st_kv_hex("spi_gcr=", RD(SPI0 + 0x04));
++	st_kv_hex("spi_tcr=", RD(SPI0 + 0x08));
++	st_kv_hex("spi_isr=", RD(SPI0 + 0x14));
++	st_kv_hex("spi_fsr=", RD(SPI0 + 0x1C));
++	st_kv_hex("spi_ccr=", RD(SPI0 + 0x24));
++	st_str("end\r\n");
++	mmc_bwrite_raw(g_card, RA303_STATUS_SECTOR, STATUS_BYTES / 512, g_st);
++}
++
++/* ---- bit-banged SPI on PC2 CLK, PC3 CS, PC4 MOSI, PC5 MISO, PC6 WP, PC7 HOLD ---- */
++#define B_CLK  (1u << 2)
++#define B_CS   (1u << 3)
++#define B_MOSI (1u << 4)
++#define B_MISO (1u << 5)
++#define B_WP   (1u << 6)
++#define B_HOLD (1u << 7)
++
++static u32 bb_dat;
++
++static void bb_init(void)
++{
++	u32 cfg;
++
++	bb_dat = (RD(PC_DAT) & ~(B_CLK | B_MOSI)) | B_CS | B_WP | B_HOLD;
++	WR(PC_DAT, bb_dat);
++	cfg = RD(PC_CFG0);
++	cfg &= 0x000000FFu;                 /* keep PC0, PC1 */
++	cfg |= (1u << 8) | (1u << 12) | (1u << 16) | (0u << 20) |
++	       (1u << 24) | (1u << 28);     /* PC2-4,6,7 out; PC5 in */
++	WR(PC_CFG0, cfg);
++	udelay(10);
++}
++
++static void bb_cs(int low)
++{
++	if (low)
++		bb_dat &= ~B_CS;
++	else
++		bb_dat |= B_CS;
++	WR(PC_DAT, bb_dat);
++	udelay(1);
++}
++
++static u8 bb_byte(u8 out)
++{
++	u8 in = 0;
++	int i;
++
++	for (i = 7; i >= 0; i--) {
++		if (out & (1u << i))
++			bb_dat |= B_MOSI;
++		else
++			bb_dat &= ~B_MOSI;
++		WR(PC_DAT, bb_dat);
++		WR(PC_DAT, bb_dat | B_CLK);
++		in = (in << 1) | ((RD(PC_DAT) & B_MISO) ? 1 : 0);
++		WR(PC_DAT, bb_dat);
++	}
++	return in;
++}
++
++static void bb_xfer(const u8 *tx, u32 txn, u8 *rx, u32 rxn)
++{
++	u32 i;
++
++	bb_cs(1);
++	for (i = 0; i < txn; i++)
++		bb_byte(tx[i]);
++	for (i = 0; i < rxn; i++)
++		rx[i] = bb_byte(0x00);
++	bb_cs(0);
++}
++
++static int id_ok(const u8 *id)
++{
++	return !(id[0] == 0x00 && id[1] == 0x00 && id[2] == 0x00) &&
++	       !(id[0] == 0xFF && id[1] == 0xFF && id[2] == 0xFF) &&
++	       id[0] != 0xFF && id[0] != 0x00;
++}
++
++static void hang(void)
++{
++	while (1)
++		asm volatile("wfi");
++}
++
++static u32 *crc_table(void)
++{
++	u32 *t = (u32 *)CRC_TABLE_ADDR;
++	u32 i, j, c;
++
++	for (i = 0; i < 256; i++) {
++		c = i;
++		for (j = 0; j < 8; j++)
++			c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
++		t[i] = c;
++	}
++	return t;
++}
++
++
++#ifdef RA303_MODE_FLASH
++/*
++ * Flasher: makes the SPI NOR identical to IMAGE.BIN on the card.
++ * Only these flash commands exist: 06h WREN, 20h 4 KiB sector erase,
++ * 02h page program, 05h/35h/15h status reads, 9Fh ID, 03h read.
++ * No status-register writes, no chip/block erase.  Works sector by sector,
++ * skips identical sectors, verifies every written sector, and resumes after
++ * a reset (progress kept in STATUS.TXT).  Only accepts JEDEC 20 40 18.
++ */
++#define FL_SIZE      (16u << 20)
++/* only this window is ever written: ROOTFS; GPT/boot and UDISK (settings) are left alone */
++#define FL_LO        0x001F0000u
++#define FL_HI        0x00FE0000u
++#define IMG_ADDR     0x40400000UL
++#define CUR_ADDR     0x40500000UL
++
++static u8 sr_read(u8 c)
++{
++	u8 v = 0xff;
++
++	spi_xfer(1, &c, 1, &v);
++	return v;
++}
++
++static int wait_ready(u32 loops_100us)
++{
++	while (loops_100us--) {
++		if (!(sr_read(0x05) & 1))
++			return 0;
++		udelay(100);
++	}
++	return -1;
++}
++
++static int wren(void)
++{
++	u8 c = 0x06;
++
++	spi_xfer(1, &c, 0, NULL);
++	return (sr_read(0x05) & 2) ? 0 : -1;
++}
++
++static int sector_write(u32 addr, const u8 *data)
++{
++	static u8 pg[4 + 256];
++	u32 p, i;
++	int allff;
++
++	if (addr >= FL_SIZE || (addr & 0xfff))
++		return -10;
++	if (wren())
++		return -1;
++	pg[0] = 0x20; pg[1] = addr >> 16; pg[2] = addr >> 8; pg[3] = addr;
++	spi_xfer(4, pg, 0, NULL);
++	if (wait_ready(20000))          /* 2 s */
++		return -2;
++	for (p = 0; p < 4096; p += 256) {
++		allff = 1;
++		for (i = 0; i < 256; i++)
++			if (data[p + i] != 0xff) { allff = 0; break; }
++		if (allff)
++			continue;
++		if (wren())
++			return -3;
++		pg[0] = 0x02; pg[1] = (addr + p) >> 16; pg[2] = (addr + p) >> 8; pg[3] = addr + p;
++		for (i = 0; i < 256; i++)
++			pg[4 + i] = data[p + i];
++		spi_xfer(4 + 256, pg, 0, NULL);
++		if (wait_ready(500))    /* 50 ms */
++			return -4;
++	}
++	return 0;
++}
++
++static int spi_read(u32 addr, u8 *buf, u32 len)
++{
++	u8 c[4] = { 0x03, addr >> 16, addr >> 8, addr };
++
++	return spi_xfer(4, c, len, buf);
++}
++
++static int mem_eq(const u8 *a, const u8 *b, u32 n)
++{
++	while (n--)
++		if (*a++ != *b++)
++			return 0;
++	return 1;
++}
++
++static u32 g_resume, g_changed, g_passes;
++static u8 g_sr[3];
++static int g_err;
++
++static void fl_status(const char *stage, const u8 *id, u32 pos, u32 clean)
++{
++	st_reset();
++	st_str("RA303 FLASH v2\r\nboots=");
++	st_dec(g_boots);
++	st_str("\r\nstage=");
++	st_str(stage);
++	st_str("\r\njedec=");
++	st_hex(id[0], 2); st_hex(id[1], 2); st_hex(id[2], 2);
++	st_str("\r\nsr=");
++	st_hex(g_sr[0], 2); st_hex(g_sr[1], 2); st_hex(g_sr[2], 2);
++	st_str("\r\nresume=");
++	st_dec(g_resume);
++	st_str("\r\npos=");
++	st_dec(pos);
++	st_str("\r\nchanged_sectors=");
++	st_dec(g_changed);
++	st_str("\r\npasses=");
++	st_dec(g_passes);
++	st_str("\r\nerr=");
++	st_dec((u32)(-g_err));
++	st_str("\r\nclean=");
++	st_dec(clean);
++	st_str("\r\nend\r\n");
++	mmc_bwrite_raw(g_card, RA303_STATUS_SECTOR, STATUS_BYTES / 512, g_st);
++}
++
++static u32 parse_field(const char *key)
++{
++	const char *p = g_st;
++	int k, n = 0;
++
++	while (key[n])
++		n++;
++	for (k = 0; k < 480; k++, p++) {
++		int j;
++
++		for (j = 0; j < n && p[j] == key[j]; j++)
++			;
++		if (j == n) {
++			u32 v = 0;
++
++			p += n;
++			while (*p >= '0' && *p <= '9')
++				v = v * 10 + (*p++ - '0');
++			return v;
++		}
++	}
++	return 0;
++}
++
++static void ra303_flash(int card_no, u32 *tbl)
++{
++	u8 id[4] = { 0, 0, 0, 0 };
++	u8 *img = (u8 *)IMG_ADDR, *cur = (u8 *)CUR_ADDR;
++	u32 off, s, clean;
++	int tries, dirty, chunks = 0;
++	u8 c;
++
++	(void)tbl;
++	g_resume = 0;
++	g_boots = 1;
++	clean = 0;
++	if (mmc_bread(card_no, RA303_STATUS_SECTOR, 1, g_st) == 1) {
++		const char *p = g_st;
++
++		if (p[0] == 'R' && p[6] == 'F' && p[7] == 'L' && p[13] == '2') { /* "RA303 FLASH v2" */
++			g_boots = parse_field("boots=") + 1;
++			g_resume = parse_field("resume=");
++			g_passes = parse_field("passes=");
++			clean = parse_field("clean=");
++		}
++	}
++	if (g_resume >= FL_SIZE || (g_resume & 0xffff)) {
++		g_resume = 0;
++		clean = 0;
++	}
++	if (clean > FL_SIZE)
++		clean = 0;
++
++	if (spi_init()) {
++		fl_status("SPI_INIT_FAIL", id, 0, clean);
++		hang();
++	}
++	c = 0x9F;
++	spi_xfer(1, &c, 3, id);
++	if (id[0] != 0x20 || id[1] != 0x40 || id[2] != 0x18) {
++		fl_status("WRONG_CHIP", id, 0, clean);
++		hang();
++	}
++	g_sr[0] = sr_read(0x05); g_sr[1] = sr_read(0x35); g_sr[2] = sr_read(0x15);
++	if ((g_sr[0] & 0x7C) || (g_sr[1] & 0x40)) {
++		fl_status("PROTECTED", id, 0, clean);
++		hang();
++	}
++
++	/*
++	 * Circular scan: compare (and rewrite if needed) chunk by chunk starting
++	 * at the saved position.  "clean" counts consecutive bytes found equal;
++	 * the flash is proven identical once it covers the whole 16 MiB, even if
++	 * that coverage spans several resets.
++	 */
++	off = g_resume;
++	while (clean < FL_SIZE) {
++		if (mmc_bread(card_no, RA303_DUMP_SECTOR + off / 512,
++			      CHUNK / 512, img) != CHUNK / 512) {
++			g_err = -20;
++			fl_status("SD_READ_FAIL", id, off, clean);
++			hang();
++		}
++		if (spi_read(off, cur, CHUNK)) {
++			g_err = -21;
++			fl_status("SPI_READ_FAIL", id, off, clean);
++			hang();
++		}
++		dirty = 0;
++		for (s = 0; s < CHUNK; s += 4096) {
++			if (off + s < FL_LO || off + s >= FL_HI)
++				continue;
++			if (mem_eq(img + s, cur + s, 4096))
++				continue;
++			dirty = 1;
++			for (tries = 0; tries < 3; tries++) {
++				g_err = sector_write(off + s, img + s);
++				if (g_err == 0 && spi_read(off + s, cur + s, 4096) == 0 &&
++				    mem_eq(img + s, cur + s, 4096))
++					break;
++			}
++			if (tries == 3) {
++				fl_status("WRITE_FAIL", id, off + s, clean);
++				hang();
++			}
++			g_changed++;
++		}
++		clean = dirty ? 0 : clean + CHUNK;
++		off = (off + CHUNK) % FL_SIZE;
++		if (off == 0)
++			g_passes++;
++		if (++chunks % 16 == 0 || dirty) {
++			g_resume = off;
++			fl_status("FLASHING", id, off, clean);
++		}
++	}
++	g_resume = off;
++	fl_status("DONE", id, off, clean);
++	hang();
++}
++#endif
++
++void ra303_dump(int card_no)
++{
++	u8 id[4] = { 0, 0, 0, 0 };
++	u8 cmd[8];
++	u8 *buf = (u8 *)BUF_ADDR;
++	u32 size, off, i, txn, crc = 0xFFFFFFFFu;
++	u32 *tbl;
++	int four_byte, use_bb = 0, ctrl_ok = 0;
++
++	g_card = card_no;
++	g_st = (char *)STATUS_ADDR;
++	tbl = crc_table();
++#ifdef RA303_MODE_FLASH
++	ra303_flash(card_no, tbl);
++#endif
++
++	/* count boots: detects an external reset (MCU / watchdog) loop */
++	g_boots = 1;
++	if (mmc_bread(card_no, RA303_STATUS_SECTOR, 1, g_st) == 1) {
++		const char *p = g_st;
++		int k;
++
++		for (k = 0; k < 400; k++, p++) {
++			if (p[0] == 'b' && p[1] == 'o' && p[2] == 'o' &&
++			    p[3] == 't' && p[4] == 's' && p[5] == '=') {
++				u32 v = 0;
++
++				p += 6;
++				while (*p >= '0' && *p <= '9')
++					v = v * 10 + (*p++ - '0');
++				g_boots = v + 1;
++				break;
++			}
++		}
++	}
++	printf("RA303 dumper v3: start\n");
++	st_write("START", id, 0, 0, 0);
++
++	/*
++	 * Only non-destructive commands are used: FFh (exit continuous/QPI
++	 * read), 66h/99h (software reset of volatile state), ABh (release from
++	 * deep power-down / read signature), 9Fh (JEDEC ID), 90h (REMS),
++	 * 03h/13h (read).  No write-enable, erase, program or status writes.
++	 */
++
++	/* 1) SPI controller */
++	if (spi_init() == 0) {
++		cmd[0] = 0xFF;
++		spi_xfer(1, cmd, 0, NULL);
++		cmd[0] = 0x66;
++		spi_xfer(1, cmd, 0, NULL);
++		cmd[0] = 0x99;
++		spi_xfer(1, cmd, 0, NULL);
++		udelay(1000);
++		cmd[0] = 0xAB; cmd[1] = cmd[2] = cmd[3] = 0;
++		spi_xfer(4, cmd, 1, &g_res_ctrl);
++		udelay(1000);
++		cmd[0] = 0x9F;
++		spi_xfer(1, cmd, 4, g_id_ctrl);
++		ctrl_ok = id_ok(g_id_ctrl);
++	}
++	st_write(ctrl_ok ? "CTRL_ID_OK" : "CTRL_ID_FAIL", g_id_ctrl, 0, 0, 0);
++
++	/* 2) bit-banged GPIO, independent of the SPI controller and its clock */
++	if (!ctrl_ok) {
++		bb_init();
++		cmd[0] = 0xFF; bb_xfer(cmd, 1, NULL, 0);
++		cmd[0] = 0x66; bb_xfer(cmd, 1, NULL, 0);
++		cmd[0] = 0x99; bb_xfer(cmd, 1, NULL, 0);
++		udelay(1000);
++		cmd[0] = 0xAB; cmd[1] = cmd[2] = cmd[3] = 0;
++		bb_xfer(cmd, 4, &g_res_bb, 1);
++		udelay(1000);
++		cmd[0] = 0x9F; bb_xfer(cmd, 1, g_id_bb, 4);
++		cmd[0] = 0x90; cmd[1] = cmd[2] = cmd[3] = 0;
++		bb_xfer(cmd, 4, g_rems_bb, 2);
++		if (!id_ok(g_id_bb)) {
++			g_via = "none";
++			st_write("ID_FAIL", g_id_bb, 0, 0, 0);
++			hang();
++		}
++		use_bb = 1;
++	}
++
++	g_via = use_bb ? "bitbang" : "ctrl";
++	for (i = 0; i < 3; i++)
++		id[i] = use_bb ? g_id_bb[i] : g_id_ctrl[i];
++
++	/* JEDEC capacity byte: 2^n bytes */
++	if (id[2] >= 0x14 && id[2] <= 0x19)
++		size = 1u << id[2];
++	else
++		size = 16u << 20;
++	if (size > DUMP_MAX_BYTES)
++		size = DUMP_MAX_BYTES;
++	four_byte = size > (16u << 20);
++
++	st_write("READING", id, size, 0, 0);
++
++	for (off = 0; off < size; off += CHUNK) {
++		if (four_byte) {
++			cmd[0] = 0x13; /* READ with 4-byte address */
++			cmd[1] = (off >> 24) & 0xff;
++			cmd[2] = (off >> 16) & 0xff;
++			cmd[3] = (off >> 8) & 0xff;
++			cmd[4] = off & 0xff;
++			txn = 5;
++		} else {
++			cmd[0] = 0x03; /* READ */
++			cmd[1] = (off >> 16) & 0xff;
++			cmd[2] = (off >> 8) & 0xff;
++			cmd[3] = off & 0xff;
++			txn = 4;
++		}
++		if (use_bb) {
++			bb_xfer(cmd, txn, buf, CHUNK);
++		} else if (spi_xfer(txn, cmd, CHUNK, buf)) {
++			st_write("SPI_READ_FAIL", id, size, off, crc ^ 0xFFFFFFFFu);
++			hang();
++		}
++		for (i = 0; i < CHUNK; i++)
++			crc = tbl[(crc ^ buf[i]) & 0xff] ^ (crc >> 8);
++		if (mmc_bwrite_raw(card_no, RA303_DUMP_SECTOR + off / 512,
++				   CHUNK / 512, buf) != CHUNK / 512) {
++			st_write("SD_WRITE_FAIL", id, size, off, crc ^ 0xFFFFFFFFu);
++			hang();
++		}
++		if (((off + CHUNK) & 0xFFFFF) == 0)
++			st_write("READING", id, size, off + CHUNK,
++				 crc ^ 0xFFFFFFFFu);
++	}
++
++	st_write("DONE", id, size, size, crc ^ 0xFFFFFFFFu);
++	printf("RA303 dumper: done\n");
++	hang();
++}
